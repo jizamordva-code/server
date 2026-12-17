@@ -352,6 +352,7 @@ def match_dict(m, cells):
 def delete_room(db, room):
     for k in [k for k in _pending_loss if k[0] == room.room_id]:
         _pending_loss.pop(k, None)
+    db.query(Kv).filter(Kv.tag.startswith("action:" + room.room_id + ":", autoescape=True)).delete(synchronize_session=False)
     delete_cells(db, "m", room.room_id)
     db.query(Match).filter(Match.room_id == room.room_id).delete()
     db.query(Kv).filter(Kv.tag.startswith("theft:" + room.room_id + ":", autoescape=True)).delete(synchronize_session=False)
@@ -1049,6 +1050,8 @@ def admin_update_score(player_id: str, add_score: int, admin_token: str = "", x_
         raise HTTPException(status_code=400, detail="invalid_score_delta")
     with session() as db:
         ensure_player(db, player_id)
+        if add_score < 0:
+            db.merge(Kv(tag=_wallet_key(player_id), value="1", updated_at=now()))
         new_total = Player.total_ex + int(add_score)
         db.execute(update(Player).where(Player.player_id == player_id)
                    .values(total_ex=case((new_total < 0, 0), else_=new_total)))
@@ -1084,36 +1087,36 @@ def update_score(player_id: str, add_score: int):
     return {"status": "updated", "total_ex": total}
 
 
+def _wallet_key(player_id):
+    return "wallet_managed:" + hashlib.sha256(player_id.encode()).hexdigest()
+
+
 @api.get("/sync_score")
-def sync_score(player_id: str, local_rating: int, spend: int = 0, earn: int = 0, operation_id: str = ""):
-    """One lobby round-trip: legacy max merge + durable local gains/spends.
-    The last pending operation receipt makes retries after a lost response safe.
-    """
+def sync_score(player_id: str, local_rating: int, spend: int = 0, earn: int = 0,
+               operation_id: str = "", wallet_v2: bool = False):
     spend, earn = max(0, spend), max(0, earn)
+    if (spend or earn) and not operation_id:
+        return {"status": "missing_operation"}
     with session() as db:
+        existed = db.query(Player.id).filter_by(player_id=player_id).first() is not None
         ensure_player(db, player_id)
         p = db.query(Player).filter_by(player_id=player_id).with_for_update().one()
-        receipt = None
+        key = _wallet_key(player_id)
+        managed = db.get(Kv, key) is not None
+        if wallet_v2 and not managed:
+            db.add(Kv(tag=key, value="1", updated_at=now()))
         if spend or earn:
-            if not operation_id:
-                return {"status": "missing_operation"}
-            tag = "wallet_sync:" + hashlib.sha256(player_id.encode()).hexdigest()
-            receipt = db.get(Kv, tag)
-            if receipt:
-                previous = json.loads(receipt.value)
-                if previous.get("id") == operation_id:
-                    return {"status": "updated", "total_ex": previous["total_ex"]}
-        base = max(0, local_rating + spend - earn)
-        total = max(0, max(int(p.total_ex or 0), base) + earn - spend)
-        if total != p.total_ex:
-            p.total_ex = total
-        if spend or earn:
-            if receipt is None:
-                receipt = Kv(tag=tag)
-                db.add(receipt)
-            receipt.value = json.dumps({"id": operation_id, "total_ex": total})
-            receipt.updated_at = now()
-        return {"status": "updated", "total_ex": total}
+            digest = hashlib.sha256(player_id.encode()).hexdigest()
+            legacy = db.get(Kv, "wallet_sync:" + digest)
+            tag = "wallet_op:" + digest + ":" + hashlib.sha256(operation_id.encode()).hexdigest()
+            if db.get(Kv, tag) or (legacy and json.loads(legacy.value).get("id") == operation_id):
+                return {"status": "updated", "total_ex": p.total_ex}
+            db.add(Kv(tag=tag, value="1", updated_at=now()))
+        base = int(p.total_ex or 0)
+        if not existed or (not managed and not wallet_v2):
+            base = max(base, local_rating + spend - earn)
+        p.total_ex = max(0, base + earn - spend)
+        return {"status": "updated", "total_ex": p.total_ex}
 
 
 @api.get("/store_data")
@@ -1211,8 +1214,10 @@ def find_or_create_room(player_id: str):
 
 @api.get("/cancel_room")
 def cancel_room(room_id: str):
-    with room_lock(room_id), session() as db:
+    with MM_LOCK, room_lock(room_id), session() as db:
         room = db.query(Room).filter(Room.room_id == room_id).first()
+        if room and room.status == "READY":
+            return {"status": "ready", "room_status": "READY"}
         if room and room.status == "WAITING":
             delete_room(db, room)
     return {"status": "cancelled"}
@@ -1345,7 +1350,7 @@ def _1v1_tick(db, m, cells, player_id, t):
 
 
 @api.get("/get_match")
-def get_match(room_id: str, player_id: str = "", skulls: int = -1, energy: int = -1, theft_ack: int = -1):
+def get_match(room_id: str, player_id: str = "", skulls: int = -1, energy: int = -1, theft_ack: int = -1, server_resources: bool = False):
     with room_lock(room_id), session() as db:
         m = get_match_row(db, room_id)
         if not m:
@@ -1362,15 +1367,18 @@ def get_match(room_id: str, player_id: str = "", skulls: int = -1, energy: int =
         # Legacy clients have no ack; apply and consume only the first pending loss.
         pending_legacy = _pending_loss.pop((room_id,player_id),0) if theft_ack < 0 and player_id else 0
         unacked = max(0, victim_total - max(theft_ack,0)) if theft_ack >= 0 else pending_legacy
-        if player_id and skulls >= 0 and player_id not in _1v1_activity.get(room_id, {}).get("bots", set()):
+        if not server_resources and player_id and skulls >= 0 and player_id not in _1v1_activity.get(room_id, {}).get("bots", set()):
             if player_id == m.host_id:
                 m.host_skulls, m.host_energy = max(0,skulls-unacked), max(0, energy)
             elif player_id == m.guest_id:
                 m.guest_skulls, m.guest_energy = max(0,skulls-unacked), max(0, energy)
         cells = load_cells(db, "m", room_id)
+        if server_resources and not m.winner and m.status == "RUNNING" and player_id in (m.host_id, m.guest_id):
+            _human_income(m, cells, player_id, now())
         _1v1_tick(db, m, cells, player_id, now())
         _reward_match(db, m)
         d = match_dict(m, cells)
+        d["server_resources"] = server_resources
         d["theft_total"] = victim_total
         d["skulls_lost"] = unacked
         d["server_time"] = now()  # клиент выравнивает свои часы по серверным (для таймеров дебаффов)
@@ -1427,16 +1435,73 @@ def _1v1_pick_start(db, m, cells, room_id, player_id, cell_index):
     return {"status": "already_running"}
 
 
+def _human_income(m, cells, player_id, t):
+    runtime = _1v1_activity.setdefault(m.room_id, {"seen": {}, "bots": set(), "next": {}})
+    due = runtime.setdefault("passive", {})
+    team = 1 if player_id == m.host_id else 2
+    if not any(c.owner == team and c.type == "yellow_energy" and c.ability_spent for c in cells):
+        due.pop(player_id, None)
+    elif t >= due.setdefault(player_id, t + 40):
+        attr = "host_skulls" if team == 1 else "guest_skulls"
+        setattr(m, attr, getattr(m, attr) + 20)
+        due[player_id] = t + 40
+
+
+def _play_action(db, m, room_id, player_id, idx, op_id, ability):
+    # Old clients account locally. New clients send a stable id for each tap.
+    cells = load_cells(db, "m", room_id)
+    action = _1v1_use_cell if ability else _1v1_capture_cell
+    if not op_id:
+        return action(db, m, cells, room_id, player_id, idx)
+    if not m:
+        return {"status": "no_match"}
+    if player_id not in (m.host_id, m.guest_id):
+        return {"status": "not_in_match"}
+    tag = "action:" + room_id + ":" + hashlib.sha256(json.dumps([player_id, op_id]).encode()).hexdigest()
+    receipt = db.get(Kv, tag)
+    if receipt:
+        result = json.loads(receipt.value)
+    else:
+        if m.status != "RUNNING" or m.winner:
+            return {"status": "finished" if m.winner else "not_ready"}
+        if not 0 <= idx < len(cells):
+            return {"status": "bad_index"}
+        prefix = "host_" if player_id == m.host_id else "guest_"
+        _human_income(m, cells, player_id, now())
+        typ = cells[idx].type
+        price = ABILITY_STATS_2V2.get(typ, (0,))[0] if ability else 0
+        energy = getattr(m, prefix + "energy")
+        if energy < price:
+            return {"status": "no_energy"}
+        args = (db, m, cells, room_id, player_id, idx)
+        result = action(*args) if ability else action(*args, charge=True)
+        if result["status"] != "ok":
+            return result
+        if ability:
+            energy += {"brown_storage": 10, "realise": 5}.get(typ, 0) - price
+            skulls = getattr(m, prefix + "skulls")
+            skulls += {"yellow_two_line": 20, "realise": 5, "red_heal": 100}.get(typ, 0)
+            setattr(m, prefix + "energy", energy)
+            setattr(m, prefix + "skulls", int(skulls * 1.5) if typ == "red_base" else skulls)
+            if typ == "yellow_energy":
+                _human_income(m, cells, player_id, now())
+        result.pop("state", None)
+        db.add(Kv(tag=tag, value=json.dumps(result), updated_at=now()))
+    result["state"] = dict(match_dict(m, cells), server_resources=True, server_time=now(),
+                           theft_total=_theft_total(db, room_id, player_id))
+    return result
+
+
 @api.get("/capture_cell")
-def capture_cell(room_id: str, player_id: str, cell_index: int):
+def capture_cell(room_id: str, player_id: str, cell_index: int, operation_id: str = ""):
     with room_lock(room_id), session() as db:
         m = get_match_row(db, room_id)
         if player_id in _1v1_activity.get(room_id, {}).get("bots", set()):
             return {"status": "player_left"}
-        return _1v1_capture_cell(db, m, load_cells(db, "m", room_id), room_id, player_id, cell_index)
+        return _play_action(db, m, room_id, player_id, cell_index, operation_id, False)
 
 
-def _1v1_capture_cell(db, m, cells, room_id, player_id, cell_index):
+def _1v1_capture_cell(db, m, cells, room_id, player_id, cell_index, charge=False):
     if not m:
         return {"status": "no_match"}
     if m.winner != "":
@@ -1474,6 +1539,13 @@ def _1v1_capture_cell(db, m, cells, room_id, player_id, cell_index):
     # blue_hydralic is a one-time passive: every later capture gives +1 energy
     # while at least one activated blue_hydralic tile remains under this player's control.
     energy_bonus = 1 if mine_spent("blue_hydralic") else 0
+    if charge:
+        prefix = "host_" if is_host else "guest_"
+        balance = getattr(m, prefix + "skulls")
+        if balance < cost:
+            return {"status": "no_skulls"}
+        setattr(m, prefix + "skulls", balance - cost)
+        setattr(m, prefix + "energy", getattr(m, prefix + "energy") + energy_bonus)
     gain = 1 if cell.owner == 0 else 2
     if is_host:
         m.host_rating += gain
@@ -1505,12 +1577,12 @@ def _enemy_cells(cells, enemy, m):
 
 
 @api.get("/use_cell")
-def use_cell(room_id: str, player_id: str, cell_index: int):
+def use_cell(room_id: str, player_id: str, cell_index: int, operation_id: str = ""):
     with room_lock(room_id), session() as db:
         m = get_match_row(db, room_id)
         if player_id in _1v1_activity.get(room_id, {}).get("bots", set()):
             return {"status": "player_left"}
-        return _1v1_use_cell(db, m, load_cells(db, "m", room_id), room_id, player_id, cell_index)
+        return _play_action(db, m, room_id, player_id, cell_index, operation_id, True)
 
 
 def _1v1_use_cell(db, m, cells, room_id, player_id, cell_index):
